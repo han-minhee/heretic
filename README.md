@@ -3,7 +3,7 @@
 ## Dubu checkpoint compatibility
 
 This fork keeps the upstream dependency lock by default for reproducible studies.
-For Qwen4, Gemma 4 and Muse Glimmer, use the [separate Dubu environment](https://github.com/han-minhee/dubu-stack/blob/main/docs/heretic.md)
+For Qwen4, Gemma 4 and Muse Glimmer, use the [separate Dubu environment](https://github.com/han-minhee/dubu-elastic/blob/main/docs/heretic.md)
 pinned to [bf621bc](https://github.com/han-minhee/heretic/commit/bf621bc0f85a9849e58fc935a8efe229664d330e).
 Its Transformers 5.27.1 stack passed weight-free architecture checks.
 On CPU it changed reference exports for tiny DeepSeek V4, Gemma 3 and Gemma 4E,
