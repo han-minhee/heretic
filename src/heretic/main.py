@@ -145,7 +145,9 @@ def obtain_export_strategy(
             # These are expected and harmless since we're only inspecting model structure, not running inference.
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                meta_model = get_model_class(settings.model).from_pretrained(
+                meta_model = get_model_class(
+                    settings.model, settings.model_commit
+                ).from_pretrained(
                     settings.model,
                     device_map="meta",
                     torch_dtype=torch.bfloat16,

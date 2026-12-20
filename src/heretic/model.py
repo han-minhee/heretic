@@ -27,6 +27,7 @@ from transformers import (
 from transformers.generation import (
     GenerateDecoderOnlyOutput,
 )
+from transformers.utils.hub import cached_file
 
 from .config import QuantizationMethod, Settings
 from .system import empty_cache
@@ -35,13 +36,64 @@ from .utils import Prompt, batchify, format_exception, print
 
 def get_model_class(
     model: str,
+    revision: str | None = None,
 ) -> type[AutoModelForImageTextToText] | type[AutoModelForCausalLM]:
-    configs = PretrainedConfig.get_config_dict(model)
-
-    if any(("vision_config" in config) for config in configs):
+    config, _ = PretrainedConfig.get_config_dict(model, revision=revision)
+    if config.get("vision_config") is not None:
         return AutoModelForImageTextToText
-    else:
-        return AutoModelForCausalLM
+    return AutoModelForCausalLM
+
+
+def load_text_inputs(model: str, revision: str | None):
+    """Use the pinned checkpoint's chat format without executing repository code."""
+    config, _ = PretrainedConfig.get_config_dict(model, revision=revision)
+    if (
+        config.get("model_type") in {"qwen4", "qwen4_moe"}
+        and cached_file(
+            model,
+            "tokenizer-compat/tokenizer_config.json",
+            revision=revision,
+            _raise_exceptions_for_missing_entries=False,
+        )
+        is not None
+    ):
+        # The publisher ships a Jinja tokenizer separately from its Python
+        # reference implementation. Keep image/video settings from the root.
+        from transformers import (
+            AutoImageProcessor,
+            AutoVideoProcessor,
+            Qwen3VLProcessor,
+        )
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            model,
+            revision=revision,
+            subfolder="tokenizer-compat",
+            trust_remote_code=False,
+        )
+        if tokenizer is None or not tokenizer.chat_template:
+            raise ValueError("Qwen4 compatibility tokenizer needs a chat template")
+        processor = Qwen3VLProcessor(
+            tokenizer=tokenizer,
+            chat_template=tokenizer.chat_template,
+            image_processor=AutoImageProcessor.from_pretrained(
+                model, revision=revision, trust_remote_code=False
+            ),
+            video_processor=AutoVideoProcessor.from_pretrained(
+                model, revision=revision, trust_remote_code=False
+            ),
+        )
+        return tokenizer, processor
+
+    tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
+    processor = None
+    if config.get("vision_config") is not None:
+        candidate = AutoProcessor.from_pretrained(model, revision=revision)
+        # Some text-first releases have no processor and return a second
+        # tokenizer. Saving it would overwrite the configured tokenizer.
+        if not isinstance(candidate, PreTrainedTokenizerBase):
+            processor = candidate
+    return tokenizer, processor
 
 
 def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
@@ -152,23 +204,9 @@ class Model:
         print()
         print(f"Loading model [bold]{settings.model}[/]...")
 
-        # PreTrainedTokenizerBase is the "base class for all tokenizer backends"
-        # according to the documentation.
-        self.tokenizer = cast(
-            PreTrainedTokenizerBase,
-            AutoTokenizer.from_pretrained(
-                settings.model,
-                **self.revision_kwargs,
-            ),
+        self.tokenizer, self.processor = load_text_inputs(
+            settings.model, settings.model_commit
         )
-
-        # Multimodal models have a processor we'll want to save.
-        self.processor = None
-        if get_model_class(settings.model) == AutoModelForImageTextToText:
-            self.processor = AutoProcessor.from_pretrained(
-                settings.model,
-                **self.revision_kwargs,
-            )
 
         # Fallback for tokenizers that don't declare a special pad token.
         if self.tokenizer.pad_token is None:
@@ -205,7 +243,9 @@ class Model:
                 if quantization_config is not None:
                     extra_kwargs["quantization_config"] = quantization_config
 
-                self.model = get_model_class(settings.model).from_pretrained(
+                self.model = get_model_class(
+                    settings.model, settings.model_commit
+                ).from_pretrained(
                     settings.model,
                     dtype=dtype,
                     device_map=settings.device_map,
@@ -376,7 +416,9 @@ class Model:
 
             # Load base model in full precision on CPU to avoid VRAM issues
             print("* Loading base model on CPU (this may take a while)...")
-            base_model = get_model_class(self.settings.model).from_pretrained(
+            base_model = get_model_class(
+                self.settings.model, self.settings.model_commit
+            ).from_pretrained(
                 self.settings.model,
                 torch_dtype=self.model.dtype,
                 device_map="cpu",
@@ -446,7 +488,9 @@ class Model:
         if quantization_config is not None:
             extra_kwargs["quantization_config"] = quantization_config
 
-        self.model = get_model_class(self.settings.model).from_pretrained(
+        self.model = get_model_class(
+            self.settings.model, self.settings.model_commit
+        ).from_pretrained(
             self.settings.model,
             dtype=self.dtype,
             device_map=self.settings.device_map,
