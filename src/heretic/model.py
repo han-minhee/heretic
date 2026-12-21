@@ -273,11 +273,44 @@ def _collapse_flattened_residual_streams(
     )
 
 
-# Some chat templates (e.g. gpt-oss) insert the current date into the prompt,
-# which makes the residuals, and therefore the modified model, depend on the day
-# Heretic is run. Rendering templates with a fixed date keeps results reproducible.
+# Some chat templates (e.g. gpt-oss, Muse Glimmer 1.5) insert the current date
+# into the prompt, which makes the residuals, and therefore the modified model,
+# depend on the day Heretic is run. Rendering templates with a fixed date keeps
+# results reproducible.
+class _FixedDateTime(datetime):
+    @classmethod
+    def now(cls, tz: Any = None) -> "_FixedDateTime":
+        return cls(2026, 1, 1, tzinfo=tz or UTC)
+
+
 def strftime_fixed_date(format: str) -> str:
     return datetime(2026, 1, 1, tzinfo=UTC).strftime(format)
+
+
+def _apply_chat_template_fixed_date(
+    tokenizer: PreTrainedTokenizerBase,
+    chats: Any,
+    **kwargs: Any,
+) -> Any:
+    """Render a Jinja chat template with a deterministic date across transformers versions."""
+    from transformers.utils import chat_template_utils
+
+    # transformers 5.28+ passes kwargs through _plain_template_data(), turning
+    # callables like strftime_now into inert strings that shadow the Jinja global.
+    if hasattr(chat_template_utils, "_plain_template_data"):
+        orig_datetime = getattr(chat_template_utils, "datetime", None)
+        if orig_datetime is not None:
+            cast(Any, chat_template_utils).datetime = _FixedDateTime
+        try:
+            return tokenizer.apply_chat_template(chats, **kwargs)
+        finally:
+            if orig_datetime is not None:
+                cast(Any, chat_template_utils).datetime = orig_datetime
+    return tokenizer.apply_chat_template(
+        chats,
+        strftime_now=strftime_fixed_date,
+        **kwargs,
+    )
 
 
 def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bool:
@@ -893,12 +926,11 @@ class Model:
         # for batched operation with tokenize=False.
         chat_prompts = cast(
             list[str],
-            self.tokenizer.apply_chat_template(
+            _apply_chat_template_fixed_date(
+                self.tokenizer,
                 chats,
                 add_generation_prompt=True,
                 tokenize=False,
-                # Overrides the function that templates call to get the current date.
-                strftime_now=strftime_fixed_date,
             ),
         )
 

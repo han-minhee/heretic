@@ -90,9 +90,9 @@ from .config import (
 from .evaluator import Evaluator
 from .model import (
     Model,
+    _apply_chat_template_fixed_date,
     _is_mistral_common_tokenizer,
     get_model_class,
-    strftime_fixed_date,
 )
 from .modifier import load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
@@ -575,11 +575,11 @@ def run():
             # for a single chat operation with tokenize=False.
             dummy_prompt = cast(
                 str,
-                model.tokenizer.apply_chat_template(
+                _apply_chat_template_fixed_date(
+                    model.tokenizer,
                     dummy_messages,
                     add_generation_prompt=True,
                     tokenize=False,
-                    strftime_now=strftime_fixed_date,
                 ),
             )
 

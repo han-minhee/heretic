@@ -357,6 +357,32 @@ class MuseGlimmer15Tests(unittest.TestCase):
         self.assertEqual(vision_cfg.video_compression_ratio, 4)
         self.assertEqual(gen_cfg.eos_token_id, 200001)
 
+    def test_fixed_date_helper_handles_transformers_528_sanitizer(self) -> None:
+        from transformers.utils import chat_template_utils
+
+        from heretic.model import _apply_chat_template_fixed_date
+
+        captured: dict[str, Any] = {}
+
+        class _Tok:
+            def apply_chat_template(self, chats: Any, **kwargs: Any) -> str:
+                captured["kwargs"] = kwargs
+                captured["year"] = chat_template_utils.datetime.now().year
+                return "ok"
+
+        tok = cast(Any, _Tok())
+        orig_dt = chat_template_utils.datetime
+        with patch.object(
+            chat_template_utils, "_plain_template_data", lambda x: x, create=True
+        ):
+            res = _apply_chat_template_fixed_date(
+                tok, [{"role": "user", "content": "hi"}], tokenize=False
+            )
+        self.assertEqual(res, "ok")
+        self.assertNotIn("strftime_now", captured["kwargs"])
+        self.assertEqual(captured["year"], 2026)
+        self.assertIs(chat_template_utils.datetime, orig_dt)
+
 
 class Mistral5TokenizerAndLayerTests(unittest.TestCase):
     def test_load_text_inputs_uses_mistral_common_and_skips_missing_processor(
