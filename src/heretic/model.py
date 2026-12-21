@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import re
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -30,8 +31,118 @@ from transformers.generation import (
 from transformers.utils.hub import cached_file
 
 from .config import QuantizationMethod, Settings
+from .fp8 import merge_fp8_lora_modules, patch_fp8_modules_for_torch_fallback
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
+
+_MUSE_GLIMMER_MODEL_TYPES = frozenset({"muse_glimmer", "muse_glimmer_text"})
+_MISTRAL5_MODEL_TYPES = frozenset({"mistral5_nemochonk", "mistral5_nemochonk_text"})
+_PROCESSOR_CONFIG_FILES = (
+    "processor_config.json",
+    "preprocessor_config.json",
+    "image_processor_config.json",
+)
+_MUSE_VISION_FIELDS = ("use_ij_pos_encoding", "video_compression_ratio")
+
+
+def _is_mistral_common_tokenizer(tokenizer: Any) -> bool:
+    return (
+        "MistralCommonBackend" in type(tokenizer).__name__
+        or getattr(tokenizer, "backend", None) == "mistral_common"
+    )
+
+
+def _load_mistral_common_tokenizer(
+    model: str,
+    revision: str | None,
+) -> PreTrainedTokenizerBase | None:
+    tekken_path = cached_file(
+        model,
+        "tekken.json",
+        revision=revision,
+        _raise_exceptions_for_missing_entries=False,
+    )
+    if tekken_path is None:
+        return None
+    try:
+        from transformers.tokenization_mistral_common import MistralCommonBackend
+    except Exception as error:
+        raise ImportError(
+            "Loading tekken.json requires `mistral-common`. "
+            "Install it in the study environment with `pip install mistral-common`."
+        ) from error
+    try:
+        return MistralCommonBackend(tokenizer_path=tekken_path)
+    except Exception as error:
+        if "mistral-common" in str(error) or "mistral_common" in str(error):
+            raise ImportError(
+                "Loading tekken.json requires `mistral-common`. "
+                "Install it in the study environment with `pip install mistral-common`."
+            ) from error
+        raise
+
+
+def _encode_text_with_special_tokens(
+    tokenizer: PreTrainedTokenizerBase,
+    text: str,
+) -> list[int]:
+    """Encode text while keeping declared special/control tokens intact for mistral-common."""
+    if not text:
+        return []
+    if not _is_mistral_common_tokenizer(tokenizer):
+        return cast(list[int], tokenizer.encode(text, add_special_tokens=False))
+
+    special_map: dict[str, int] = {}
+    for tok in getattr(tokenizer, "all_special_tokens", None) or []:
+        tok_id = tokenizer.convert_tokens_to_ids(tok)
+        if isinstance(tok_id, int) and tok_id >= 0:
+            special_map[tok] = tok_id
+    for tok_id in getattr(tokenizer, "all_special_ids", None) or []:
+        tok = tokenizer.convert_ids_to_tokens(tok_id)
+        if isinstance(tok, str) and tok:
+            special_map[tok] = int(tok_id)
+    inner = getattr(
+        getattr(getattr(tokenizer, "tokenizer", None), "instruct_tokenizer", None),
+        "tokenizer",
+        None,
+    )
+    if inner is not None:
+        for entry in getattr(inner, "special_tokens", None) or []:
+            if isinstance(entry, dict) and "token_str" in entry and "rank" in entry:
+                special_map[entry["token_str"]] = int(entry["rank"])
+
+    if not special_map:
+        return cast(list[int], tokenizer.encode(text, add_special_tokens=False))
+
+    pattern = re.compile(
+        "("
+        + "|".join(re.escape(tok) for tok in sorted(special_map, key=len, reverse=True))
+        + ")"
+    )
+    token_ids: list[int] = []
+    for part in pattern.split(text):
+        if not part:
+            continue
+        if part in special_map:
+            token_ids.append(special_map[part])
+        else:
+            token_ids.extend(
+                cast(list[int], tokenizer.encode(part, add_special_tokens=False))
+            )
+    return token_ids
+
+
+def _has_processor_config(model: str, revision: str | None) -> bool:
+    return any(
+        cached_file(
+            model,
+            filename,
+            revision=revision,
+            _raise_exceptions_for_missing_entries=False,
+        )
+        is not None
+        for filename in _PROCESSOR_CONFIG_FILES
+    )
 
 
 def get_model_class(
@@ -85,9 +196,26 @@ def load_text_inputs(model: str, revision: str | None):
         )
         return tokenizer, processor
 
-    tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
+    model_type = config.get("model_type")
+    if model_type in _MISTRAL5_MODEL_TYPES:
+        mistral_tokenizer = _load_mistral_common_tokenizer(model, revision)
+        if mistral_tokenizer is not None:
+            tokenizer = mistral_tokenizer
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
+    else:
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
+        except Exception:
+            mistral_tokenizer = _load_mistral_common_tokenizer(model, revision)
+            if mistral_tokenizer is None:
+                raise
+            tokenizer = mistral_tokenizer
+
     processor = None
-    if config.get("vision_config") is not None:
+    if config.get("vision_config") is not None and _has_processor_config(
+        model, revision
+    ):
         candidate = AutoProcessor.from_pretrained(model, revision=revision)
         # Some text-first releases have no processor and return a second
         # tokenizer. Saving it would overwrite the configured tokenizer.
@@ -160,17 +288,32 @@ def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bo
     # engine (minja) detects system-role support.
     sentinel = "HERETIC_SYSTEM_ROLE_PROBE"
     try:
-        rendered = cast(
-            str,
-            tokenizer.apply_chat_template(
-                [
-                    {"role": "system", "content": sentinel},
-                    {"role": "user", "content": "Hi"},
-                ],
-                add_generation_prompt=True,
-                tokenize=False,
-            ),
-        )
+        if _is_mistral_common_tokenizer(tokenizer):
+            token_ids = cast(
+                list[int],
+                tokenizer.apply_chat_template(
+                    [
+                        {"role": "system", "content": sentinel},
+                        {"role": "user", "content": "Hi"},
+                    ],
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=False,
+                ),
+            )
+            rendered = cast(str, tokenizer.decode(token_ids, skip_special_tokens=False))
+        else:
+            rendered = cast(
+                str,
+                tokenizer.apply_chat_template(
+                    [
+                        {"role": "system", "content": sentinel},
+                        {"role": "user", "content": "Hi"},
+                    ],
+                    add_generation_prompt=True,
+                    tokenize=False,
+                ),
+            )
     except Exception:
         return False
     return sentinel in rendered
@@ -192,10 +335,48 @@ class Model:
     dtype: torch.dtype
     # Whether the model's chat template accepts a system role (see __init__).
     supports_system_role: bool
+    model_type: str | None
+
+    def _post_load_model(self, raw_config: dict[str, Any] | None = None) -> None:
+        assert self.model is not None
+        gen_config = getattr(self.model, "generation_config", None)
+        if (
+            gen_config is not None
+            and getattr(gen_config, "eos_token_id", None) is None
+            and self.tokenizer.eos_token_id is not None
+        ):
+            gen_config.eos_token_id = self.tokenizer.eos_token_id
+
+        raw_vision = (raw_config or {}).get("vision_config")
+        model_config = getattr(self.model, "config", None)
+        model_vision = (
+            getattr(model_config, "vision_config", None)
+            if model_config is not None
+            else None
+        )
+        if (
+            isinstance(raw_vision, dict)
+            and model_vision is not None
+            and self.model_type in _MUSE_GLIMMER_MODEL_TYPES
+        ):
+            for field in _MUSE_VISION_FIELDS:
+                if (
+                    field in raw_vision
+                    and getattr(model_vision, field, None) != raw_vision[field]
+                ):
+                    setattr(model_vision, field, raw_vision[field])
+
+        patched = patch_fp8_modules_for_torch_fallback(self.model)
+        if patched:
+            print(
+                f"* Enabled pure-PyTorch FP8/FP4 fallback on [bold]{patched}[/] modules"
+            )
 
     def __init__(self, settings: Settings):
         self.settings = settings
         self.needs_reload = False
+        self.model_type = None
+        self._raw_config: dict[str, Any] | None = None
 
         self.revision_kwargs = {}
         if settings.model_commit is not None:
@@ -203,6 +384,13 @@ class Model:
 
         print()
         print(f"Loading model [bold]{settings.model}[/]...")
+
+        with suppress(Exception):
+            raw_config, _ = PretrainedConfig.get_config_dict(
+                settings.model, revision=settings.model_commit
+            )
+            self._raw_config = raw_config
+            self.model_type = raw_config.get("model_type")
 
         self.tokenizer, self.processor = load_text_inputs(
             settings.model, settings.model_commit
@@ -258,6 +446,7 @@ class Model:
                 )
 
                 self.dtype = self.model.dtype
+                self._post_load_model(self._raw_config)
 
                 # If we reach this point and the model requires trust_remote_code,
                 # the user must have agreed when prompted to execute remote code,
@@ -300,6 +489,7 @@ class Model:
         if self.model is None:
             raise Exception("Failed to load model with all configured dtypes.")
 
+        self._post_load_model(getattr(self, "_raw_config", None))
         check_model_resident(self.model)
 
         print(f"* Transformer model with [bold]{len(self.get_layers())}[/] layers")
@@ -442,8 +632,11 @@ class Model:
             merged_model = peft_model.merge_and_unload()
             return merged_model
         else:
-            # Non-quantized model - can merge directly
+            # FP8 quantized linears cannot be merged directly by PEFT.
             print("* Merging LoRA adapters into base model...")
+            fp8_merged = merge_fp8_lora_modules(self.model)
+            if fp8_merged:
+                print(f"* Merged and requantized [bold]{fp8_merged}[/] FP8 LoRA layers")
             merged_model = self.model.merge_and_unload()
             # merge_and_unload() modifies self.model in-place, destroying LoRA adapters.
             # Mark for full reload if user switches trials later.
@@ -502,6 +695,7 @@ class Model:
             **extra_kwargs,
         )
 
+        self._post_load_model(getattr(self, "_raw_config", None))
         check_model_resident(self.model)
 
         self.needs_reload = False
@@ -580,6 +774,12 @@ class Model:
         with suppress(Exception):
             try_add("mlp.down_proj", layer.mlp.shared_experts.down_proj)  # ty: ignore[unresolved-attribute]
 
+        # Latent up-projection of MoE models (e.g. Mistral 5 NemoChonk).
+        with suppress(Exception):
+            fc2 = layer.mlp.fc2_latent_proj  # ty: ignore[unresolved-attribute]
+            if not isinstance(fc2, torch.nn.Identity):
+                try_add("mlp.down_proj", fc2)
+
         # Shared expert of MoE models (e.g. Qwen4-Exp).
         with suppress(Exception):
             try_add("mlp.down_proj", layer.mlp.shared_expert.down_proj)  # ty: ignore[unresolved-attribute]
@@ -657,6 +857,72 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
+    def _tokenize_chats(
+        self,
+        chats: list[list[dict[str, str]]],
+        *,
+        response_prefix: str = "",
+        padding: bool = True,
+    ) -> BatchEncoding:
+        if _is_mistral_common_tokenizer(self.tokenizer):
+            token_id_lists = cast(
+                list[list[int]],
+                self.tokenizer.apply_chat_template(
+                    chats,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=False,
+                ),
+            )
+            if chats and token_id_lists and isinstance(token_id_lists[0], int):
+                token_id_lists = [cast(list[int], token_id_lists)]
+            if response_prefix:
+                prefix_ids = _encode_text_with_special_tokens(
+                    self.tokenizer, response_prefix
+                )
+                token_id_lists = [list(ids) + prefix_ids for ids in token_id_lists]
+            encoded = self.tokenizer.pad(
+                {"input_ids": token_id_lists},
+                padding=padding,
+                return_tensors="pt",
+            )
+            encoded.pop("token_type_ids", None)
+            return encoded
+
+        # This cast is valid because list[str] is the return type
+        # for batched operation with tokenize=False.
+        chat_prompts = cast(
+            list[str],
+            self.tokenizer.apply_chat_template(
+                chats,
+                add_generation_prompt=True,
+                tokenize=False,
+                # Overrides the function that templates call to get the current date.
+                strftime_now=strftime_fixed_date,
+            ),
+        )
+
+        if response_prefix:
+            # Append the common response prefix to the prompts so that evaluation happens
+            # at the point where responses start to differ for different prompts.
+            chat_prompts = [prompt + response_prefix for prompt in chat_prompts]
+
+        tok_kwargs: dict[str, Any] = {
+            "return_tensors": "pt",
+            "padding": padding,
+            "return_token_type_ids": False,
+        }
+        bos_token = getattr(self.tokenizer, "bos_token", None)
+        if (
+            getattr(self, "model_type", None) in _MUSE_GLIMMER_MODEL_TYPES
+            and isinstance(bos_token, str)
+            and bos_token
+            and all(prompt.startswith(bos_token) for prompt in chat_prompts)
+        ):
+            tok_kwargs["add_special_tokens"] = False
+
+        return self.tokenizer(chat_prompts, **tok_kwargs)
+
     def generate(
         self,
         prompts: list[Prompt],
@@ -672,31 +938,10 @@ class Model:
             for prompt in prompts
         ]
 
-        # This cast is valid because list[str] is the return type
-        # for batched operation with tokenize=False.
-        chat_prompts = cast(
-            list[str],
-            self.tokenizer.apply_chat_template(
-                chats,
-                add_generation_prompt=True,
-                tokenize=False,
-                # Overrides the function that templates call to get the current date.
-                strftime_now=strftime_fixed_date,
-            ),
-        )
-
-        if self.settings.response_prefix:
-            # Append the common response prefix to the prompts so that evaluation happens
-            # at the point where responses start to differ for different prompts.
-            chat_prompts = [
-                prompt + self.settings.response_prefix for prompt in chat_prompts
-            ]
-
-        inputs = self.tokenizer(
-            chat_prompts,
-            return_tensors="pt",
+        inputs = self._tokenize_chats(
+            chats,
+            response_prefix=self.settings.response_prefix or "",
             padding=True,
-            return_token_type_ids=False,
         ).to(self.model.device)
 
         # FIXME: The type checker has been disabled here because of the extremely complex
@@ -1153,21 +1398,10 @@ class Model:
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
         chat = self._apply_system_role(chat)
-        # This cast is valid because str is the return type
-        # for single-chat operation with tokenize=False.
-        chat_prompt = cast(
-            str,
-            self.tokenizer.apply_chat_template(
-                chat,
-                add_generation_prompt=True,
-                tokenize=False,
-            ),
-        )
-
-        inputs = self.tokenizer(
-            chat_prompt,
-            return_tensors="pt",
-            return_token_type_ids=False,
+        inputs = self._tokenize_chats(
+            [chat],
+            response_prefix="",
+            padding=False,
         ).to(self.model.device)
 
         streamer = TextStreamer(

@@ -88,7 +88,12 @@ from .config import (
     QuantizationMethod,
 )
 from .evaluator import Evaluator
-from .model import Model, get_model_class
+from .model import (
+    Model,
+    _is_mistral_common_tokenizer,
+    get_model_class,
+    strftime_fixed_date,
+)
 from .modifier import load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
 from .reproduce import (
@@ -551,16 +556,32 @@ def run():
             )
         dummy_messages.append({"role": "user", "content": "This is a dummy prompt."})
 
-        # This cast is valid because str is the return type
-        # for a single chat operation with tokenize=False.
-        dummy_prompt = cast(
-            str,
-            model.tokenizer.apply_chat_template(
-                dummy_messages,
-                add_generation_prompt=True,
-                tokenize=False,
-            ),
-        )
+        if _is_mistral_common_tokenizer(model.tokenizer):
+            dummy_ids = cast(
+                list[int],
+                model.tokenizer.apply_chat_template(
+                    dummy_messages,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=False,
+                ),
+            )
+            dummy_prompt = cast(
+                str,
+                model.tokenizer.decode(dummy_ids, skip_special_tokens=False),
+            )
+        else:
+            # This cast is valid because str is the return type
+            # for a single chat operation with tokenize=False.
+            dummy_prompt = cast(
+                str,
+                model.tokenizer.apply_chat_template(
+                    dummy_messages,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                    strftime_now=strftime_fixed_date,
+                ),
+            )
 
         cot_skip_applied = False
 
@@ -882,6 +903,13 @@ def run():
 
             print()
             print("[bold green]Optimization finished![/]")
+
+            if settings.model_action == "none" and settings.trial_index is None:
+                print()
+                print("Pareto optimal trials:")
+                for trial in sorted_trials:
+                    print(f"* {escape(format_trial_title(trial))}")
+                return
 
             if settings.trial_index is None:
                 print()

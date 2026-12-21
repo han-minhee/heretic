@@ -365,6 +365,11 @@ class Settings(BaseSettings):
                 "[THINK]",
                 "[/THINK]",
             ),
+            # Muse Glimmer 1.5 private reasoning channel.
+            (
+                " to=self<|message|>",
+                "<|eom|><|start|>assistant to=user<|message|>",
+            ),
         ],
         description=(
             "List of pairs of the form (cot_initializer, cot_finalizer) used to skip "
@@ -530,9 +535,9 @@ class Settings(BaseSettings):
         description="Number of additional trials to run, or unset to prompt the user.",
     )
 
-    model_action: Literal["save", "upload", "chat", "benchmark"] | None = Field(
+    model_action: Literal["save", "upload", "chat", "benchmark", "none"] | None = Field(
         default=None,
-        description='Action to take with the modified model: "save", "upload", "chat", "benchmark", or unset to prompt the user.',
+        description='Action to take with the modified model: "save", "upload", "chat", "benchmark", "none", or unset to prompt the user.',
     )
 
     save_directory: str | None = Field(

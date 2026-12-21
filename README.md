@@ -3,12 +3,17 @@
 ## Dubu checkpoint compatibility
 
 This fork keeps the upstream dependency lock by default for reproducible studies.
-For Qwen4, Gemma 4 and Muse Glimmer, use the [separate Dubu environment](https://github.com/han-minhee/dubu-elastic/blob/main/docs/heretic.md)
-pinned to [bf621bc](https://github.com/han-minhee/heretic/commit/bf621bc0f85a9849e58fc935a8efe229664d330e).
+For Qwen4, Gemma 4, Muse Glimmer 1.5 and Mistral 5 Nano, use the [separate Dubu environment](https://github.com/han-minhee/dubu-elastic/blob/main/docs/heretic.md)
+pinned to this branch.
 Its Transformers 5.27.1 stack passed weight-free architecture checks.
 On CPU it changed reference exports for tiny DeepSeek V4, Gemma 3 and Gemma 4E,
 and tiny GPT-OSS failed to load. Keep existing studies on the upstream lock.
-DeepSeek V4.1 and Mistral 5 still require experimental Transformers support.
+Muse Glimmer 1.5 adds private-channel CoT closing, single-BOS rendering and
+vision config preservation. Mistral 5 Nano adds `mistral-common` chat
+tokenization, latent MoE projection targeting, pure-PyTorch FP8/MXFP4 fallback
+(auto-enabled on ROCm/CPU or via `HERETIC_FP8_TORCH_FALLBACK=1`) and FP8 LoRA
+requantizing merge support using Transformers PR #52217 in the isolated Dubu
+environment. DeepSeek V4.1 still requires experimental Transformers support.
 
 <div align="center">
 

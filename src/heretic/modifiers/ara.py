@@ -8,7 +8,6 @@ import math
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
-import bitsandbytes.functional as BNB_F
 import torch
 import torch.linalg as LA
 from optuna import Trial
@@ -22,6 +21,7 @@ from torch import Tensor
 from torch.optim import LBFGS
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.fp8 import dequantize_base_weight
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.utils import format_dataset_specification, print
 
@@ -269,17 +269,7 @@ class ARA(Modifier[Parameters]):
                     module = cast(Linear, module)
 
                     # We need the base weight in float32 to compute the effective weight.
-                    base_weight = cast(Tensor, module.base_layer.weight)
-                    quant_state = getattr(base_weight, "quant_state", None)
-
-                    if quant_state is None:
-                        W_base = base_weight.to(torch.float32)
-                    else:
-                        # Use the original dequantization logic from bitsandbytes.
-                        W_base = BNB_F.dequantize_4bit(
-                            base_weight.data,
-                            quant_state,
-                        ).to(torch.float32)
+                    W_base = dequantize_base_weight(module.base_layer)
 
                     # Pre-calculate the original row norms to preserve them.
                     # See https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
